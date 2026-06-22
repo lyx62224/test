@@ -58,8 +58,8 @@ def generate_scene_images_v2(bundle: dict, manifest: dict, output_dir: Path, ste
             payload={"model": settings.image_model, "prompt": prompt, "size": settings.image_size, "n": 1},
             headers=headers,
             timeout=settings.image_timeout,
-            retries=3,
-            retry_delay_sec=8,
+            retries=5,
+            retry_delay_sec=12,
         )
         output_path = output_dir / f"{stem}_{safe_filename(scene_name)}_scene.png"
         image_url = save_generated_image(response, output_path, timeout=settings.image_timeout)
@@ -95,8 +95,8 @@ def generate_character_images_v2(bundle: dict, manifest: dict, output_dir: Path,
             payload={"model": settings.image_model, "prompt": prompt, "size": settings.image_size, "n": 1},
             headers=headers,
             timeout=settings.image_timeout,
-            retries=3,
-            retry_delay_sec=8,
+            retries=5,
+            retry_delay_sec=12,
         )
         output_path = output_dir / f"{stem}_{safe_filename(name)}_character.png"
         image_url = save_generated_image(response, output_path, timeout=settings.image_timeout)

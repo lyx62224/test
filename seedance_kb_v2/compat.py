@@ -815,9 +815,27 @@ def build_seedance_markdown_from_compiled(compiled: dict[str, Any], structure: d
 def download_binary_file(url: str, output_path: Path, timeout: int = 300) -> None:
     if requests is None:
         raise RuntimeError("缺少 requests 依赖，无法下载生图结果。")
-    response = requests.get(url, timeout=timeout)
-    response.raise_for_status()
-    output_path.write_bytes(response.content)
+    last_error: Exception | None = None
+    temp_path = output_path.with_suffix(output_path.suffix + ".part")
+    for attempt in range(3):
+        try:
+            with requests.get(url, timeout=timeout, stream=True) as response:
+                response.raise_for_status()
+                with temp_path.open("wb") as handle:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            handle.write(chunk)
+            temp_path.replace(output_path)
+            return
+        except Exception as exc:
+            last_error = exc
+            temp_path.unlink(missing_ok=True)
+            if attempt + 1 >= 3:
+                break
+            time.sleep(4 * (attempt + 1))
+    if last_error:
+        raise last_error
+    raise RuntimeError(f"下载文件失败：{url}")
 
 
 def iter_image_items(payload: dict[str, Any]) -> list[dict[str, Any]]:

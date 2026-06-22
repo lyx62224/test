@@ -108,6 +108,14 @@ python3 run_shortdrama.py \
 
 如果启用了角色图 / 场景图 / 站位图产出，流程会在这些素材生成完成后，重新编译一次最终 `Seedance2.0 storyboard`，把每段对应的人物参考图、场景参考图、站位图显式写进 prompt。
 
+如果要把视觉站位校准切到 Qwen3-VL，直接传：
+
+- `--vision-api-key`
+- `--vision-base-url https://api.jielan.digital/v1`
+- `--vision-model qwen3-vl-flash`
+
+整批推荐先用 `qwen3-vl-flash`，疑难段再单独切 `qwen3-vl-235b-a22b-thinking`。
+
 ## 精简说明
 
 这个核心版没有打包原仓库里其他实验脚本、历史版本脚本和非必要资源，只保留当前主流程必需依赖。

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import base64
+import mimetypes
 import os
 import re
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -57,10 +61,10 @@ def _character_reference_assets(segment: dict[str, Any], manifest: dict[str, Any
         candidate = str(public_urls.get(label, "")).strip()
         if not _is_http_url(candidate):
             fallback = str(refs.get(label, "")).strip()
-            if _is_http_url(fallback):
+            if _is_http_url(fallback) or Path(fallback).exists():
                 candidate = fallback
-        if _is_http_url(candidate):
-            assets.append({"url": candidate, "role": "reference_image", "name": label})
+        if _is_http_url(candidate) or Path(candidate).exists():
+            assets.append({"url": candidate, "role": "reference_image", "name": label, "kind": "character"})
     return assets
 
 
@@ -73,24 +77,65 @@ def _scene_reference_asset(segment: dict[str, Any], manifest: dict[str, Any]) ->
     candidate = str(scene_image_urls.get(scene_name, "")).strip()
     if not _is_http_url(candidate):
         fallback = str(scene_refs.get(scene_name, "")).strip()
-        if _is_http_url(fallback):
+        if _is_http_url(fallback) or Path(fallback).exists():
             candidate = fallback
-    if not _is_http_url(candidate):
+    if not (_is_http_url(candidate) or Path(candidate).exists()):
         return None
-    return {"url": candidate, "role": "reference_image", "name": scene_name}
+    return {"url": candidate, "role": "reference_image", "name": scene_name, "kind": "scene"}
 
 
 def _blocking_reference_asset(segment: dict[str, Any], manifest: dict[str, Any]) -> dict[str, str] | None:
     mapping = manifest.get("segment_blocking_refs", {}) if isinstance(manifest.get("segment_blocking_refs", {}), dict) else {}
     candidate = str(mapping.get(str(int(segment.get("index", 0) or 0)), "")).strip()
-    if _is_http_url(candidate):
-        return {"url": candidate, "role": "reference_image", "name": f"第{int(segment.get('index', 0) or 0)}段站位图"}
+    if _is_http_url(candidate) or Path(candidate).exists():
+        return {"url": candidate, "role": "reference_image", "name": f"第{int(segment.get('index', 0) or 0)}段站位图", "kind": "blocking"}
     return None
 
 
 def _sanitize_asset_name(value: str) -> str:
     text = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "-", clean_field_text(value))
     return text.strip("-") or "asset"
+
+
+def _encode_file_as_data_url(path: Path) -> str:
+    mime_type, _ = mimetypes.guess_type(path.name)
+    resolved_mime = mime_type or "application/octet-stream"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{resolved_mime};base64,{encoded}"
+
+
+def _compress_image_for_upload(path: Path, max_width: int = 640) -> Path:
+    temp_dir = Path(tempfile.mkdtemp(prefix="seedance_ref_"))
+    output_path = temp_dir / f"{path.stem}_ref.jpg"
+    command = [
+        "sips",
+        "-s",
+        "format",
+        "jpeg",
+        "--resampleWidth",
+        str(max_width),
+        str(path),
+        "--out",
+        str(output_path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0 or not output_path.exists():
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"Failed to compress {path}")
+    return output_path
+
+
+def _resolve_local_reference_upload_url(path: Path) -> str:
+    upload_path = path
+    temp_output: Path | None = None
+    try:
+        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            temp_output = _compress_image_for_upload(path)
+            upload_path = temp_output
+        return _encode_file_as_data_url(upload_path)
+    finally:
+        if temp_output:
+            temp_output.unlink(missing_ok=True)
+            temp_output.parent.rmdir()
 
 
 def _reference_binding_prompt_lines(segment: dict[str, Any]) -> list[str]:
@@ -137,6 +182,10 @@ def build_seedance_segment_video_prompt(segment: dict[str, Any]) -> str:
         f"禁止变化：{clean_field_text(segment.get('forbidden_changes', ''))}",
         f"参考图使用规则：{clean_field_text(segment.get('reference_usage', ''))}",
         "人物一致性要求：凡是本段出现的人物，长相、发型、服装系统必须严格锁定到对应人物参考图，不允许换脸、改发型、改服装、改年龄感",
+        "移动硬约束：凡是人物发生进门、出门、上楼、带路、跟随、逼近、撤离、转身离开等位移动作，身体朝向、脚步方向、运动矢量与最终目的地必须一致",
+        "禁止错误运动：禁止倒着走、逆向滑步、身体朝镜头但脚步向反方向、已经往室内前进却视觉上像在退出空间",
+        "朝向约束：除非剧本明确要求回头、停步对视、正面情绪展示，否则不要为了出脸而把人物强行转向镜头；允许侧脸、背身、肩背、斜侧，只要动作逻辑正确",
+        "镜头约束：镜头应观察人物完成动作，不得把人物实际的前进方向改写成朝镜头走来；若人物正在进入门内、走向楼梯、被引向室内深处，镜头可侧拍、跟拍、斜后拍，但不能制造倒着走的效果",
     ]
     parts.extend(_reference_binding_prompt_lines(segment))
     return "。".join(part for part in parts if clean_field_text(part.split("：", 1)[-1])) + "。"
@@ -150,6 +199,11 @@ def _is_privacy_rejection(submission: dict[str, Any]) -> bool:
     return "InputImageSensitiveContentDetected.PrivacyInformation" in _submission_error_text(submission)
 
 
+def _is_asset_processing_rejection(submission: dict[str, Any]) -> bool:
+    text = _submission_error_text(submission)
+    return "asset is still processing and is not available yet" in text.lower()
+
+
 def _response_code(payload: dict[str, Any]) -> int:
     value = payload.get("code", 1)
     return int(1 if value is None else value)
@@ -161,6 +215,8 @@ def _upload_reference_assets(
     manifest: dict[str, Any],
     settings,
     headers: dict[str, str],
+    *,
+    force_upload_http: bool = False,
 ) -> list[dict[str, str]]:
     base_url = settings.video_api_base_url.rstrip("/")
     asset_cache = manifest.setdefault("seedance_asset_urls", {}) if isinstance(manifest, dict) else {}
@@ -178,12 +234,21 @@ def _upload_reference_assets(
         if candidate.startswith("asset://"):
             results.append(dict(item))
             continue
+        if candidate.startswith(("http://", "https://")) and not force_upload_http:
+            results.append(dict(item))
+            continue
         cached = str(asset_cache.get(candidate, "")).strip() or str(uploaded_by_url.get(candidate, "")).strip()
         if cached.startswith("asset://"):
             results.append({**item, "url": cached})
             continue
-        if not candidate.startswith(("http://", "https://")):
-            continue
+        upload_url = candidate
+        if candidate.startswith(("http://", "https://")):
+            upload_url = candidate
+        else:
+            local_path = Path(candidate)
+            if not local_path.exists():
+                continue
+            upload_url = _resolve_local_reference_upload_url(local_path)
         asset_name = _sanitize_asset_name(
             f"seg-{int(segment.get('index', 0) or 0):03d}-{item.get('name', '') or 'reference'}-{offset + 1}"
         )
@@ -191,7 +256,7 @@ def _upload_reference_assets(
             url=f"{base_url}/batch-upload-asset",
             payload={
                 "group_name": f"seedance-seg-{int(segment.get('index', 0) or 0):03d}-assets",
-                "assets": [{"name": asset_name, "url": candidate, "asset_type": "Image"}],
+                "assets": [{"name": asset_name, "url": upload_url, "asset_type": "Image"}],
             },
             headers=headers,
             timeout=min(max(settings.video_poll_timeout, 180), 600),
@@ -205,6 +270,18 @@ def _upload_reference_assets(
         if isinstance(result_items, list) and result_items:
             first = result_items[0] if isinstance(result_items[0], dict) else {}
             asset_url = str(first.get("asset_url", "")).strip()
+            if not asset_url.startswith("asset://"):
+                asset_id = str(first.get("asset_id", "")).strip()
+                if asset_id:
+                    asset_url = f"asset://{asset_id}"
+        if not asset_url.startswith("asset://"):
+            data_block = submission.get("data", {}) if isinstance(submission.get("data", {}), dict) else {}
+            assets = data_block.get("assets", [])
+            if isinstance(assets, list) and assets:
+                first = assets[0] if isinstance(assets[0], dict) else {}
+                asset_id = str(first.get("asset_id", "")).strip()
+                if asset_id:
+                    asset_url = f"asset://{asset_id}"
         if not asset_url.startswith("asset://"):
             raise RuntimeError(f"参考图资产上传返回缺少 asset_url: {submission}")
         asset_cache[candidate] = asset_url
@@ -244,6 +321,28 @@ def _build_reference_image_payload(
     return payload
 
 
+def _assetify_character_references(
+    reference_images: list[dict[str, str]],
+    segment: dict[str, Any],
+    manifest: dict[str, Any],
+    settings,
+    headers: dict[str, str],
+) -> list[dict[str, str]]:
+    character_images = [dict(item) for item in reference_images if clean_field_text(item.get("kind", "")) == "character"]
+    other_images = [dict(item) for item in reference_images if clean_field_text(item.get("kind", "")) != "character"]
+    if not character_images:
+        return [dict(item) for item in reference_images]
+    uploaded_characters = _upload_reference_assets(
+        character_images,
+        segment,
+        manifest,
+        settings,
+        headers,
+        force_upload_http=True,
+    )
+    return other_images + uploaded_characters
+
+
 def _submit_video_task_for_segment(segment: dict[str, Any], manifest: dict[str, Any], settings) -> dict[str, Any]:
     base_url = settings.video_api_base_url.rstrip("/")
     headers = {}
@@ -260,14 +359,23 @@ def _submit_video_task_for_segment(segment: dict[str, Any], manifest: dict[str, 
         ([scene_asset] if scene_asset else []) + ([blocking_asset] if blocking_asset else []) + char_assets,
         limit=5,
     )
+    direct_reference_images = _dedupe_assets([item for item in all_reference_images if _is_http_url(item.get("url", ""))], limit=5)
     non_character_reference_images = _dedupe_assets(
         ([scene_asset] if scene_asset else []) + ([blocking_asset] if blocking_asset else []),
+        limit=5,
+    )
+    direct_non_character_reference_images = _dedupe_assets([item for item in non_character_reference_images if _is_http_url(item.get("url", ""))], limit=5)
+    direct_scene_reference_images = _dedupe_assets(
+        [item for item in ([scene_asset] if scene_asset else []) if _is_http_url(item.get("url", ""))],
         limit=5,
     )
 
     payload_candidates: list[dict[str, Any]] = []
     seen_payload_urls: set[tuple[str, ...]] = set()
     for reference_images in [
+        direct_reference_images,
+        direct_non_character_reference_images,
+        direct_scene_reference_images,
         all_reference_images,
         non_character_reference_images,
         [scene_asset] if scene_asset else [],
@@ -292,6 +400,7 @@ def _submit_video_task_for_segment(segment: dict[str, Any], manifest: dict[str, 
         payload_candidates.append({"payload": payload})
 
     last_submission: dict[str, Any] | None = None
+    candidate_errors: list[str] = []
     for candidate in payload_candidates:
         if "payload" in candidate:
             payload = candidate["payload"]
@@ -318,8 +427,15 @@ def _submit_video_task_for_segment(segment: dict[str, Any], manifest: dict[str, 
             raise RuntimeError(f"视频任务提交失败: {submission}")
 
         reference_images = candidate.get("reference_images", []) if isinstance(candidate.get("reference_images", []), list) else []
-        payload = _build_reference_image_payload(prompt, reference_images, duration, settings, as_create_task=False)
-        endpoint = f"{base_url}/reference-image-to-video"
+        prepared_images = reference_images
+        try:
+            if any(not _is_http_url(image.get("url", "")) for image in reference_images):
+                prepared_images = _upload_reference_assets(reference_images, segment, manifest, settings, headers)
+        except Exception as exc:
+            candidate_errors.append(f"reference_prepare_failed[{','.join(candidate.get('image_urls', []))}]: {exc}")
+            continue
+        payload = _build_reference_image_payload(prompt, prepared_images, duration, settings, as_create_task=True)
+        endpoint = f"{base_url}/create-task"
         submission = post_json_with_retries(
             url=endpoint,
             payload=payload,
@@ -340,36 +456,49 @@ def _submit_video_task_for_segment(segment: dict[str, Any], manifest: dict[str, 
                 "task_id": task_id,
             }
         if _is_privacy_rejection(submission):
-            asset_images = _upload_reference_assets(reference_images, segment, manifest, settings, headers)
+            asset_images = _assetify_character_references(reference_images, segment, manifest, settings, headers)
             if asset_images:
                 asset_payload = _build_reference_image_payload(prompt, asset_images, duration, settings, as_create_task=True)
                 asset_endpoint = f"{base_url}/create-task"
-                asset_submission = post_json_with_retries(
-                    url=asset_endpoint,
-                    payload=asset_payload,
-                    headers=headers,
-                    timeout=settings.video_poll_timeout,
-                    retries=2,
-                    retry_delay_sec=6,
-                )
-                last_submission = asset_submission
-                if asset_submission.get("successful", False) and _response_code(asset_submission) == 0:
-                    task_id = str(((asset_submission.get("data", {}) if isinstance(asset_submission.get("data", {}), dict) else {}) or {}).get("task_id", "")).strip()
-                    if not task_id:
-                        raise RuntimeError(f"视频任务提交返回缺少 task_id: {asset_submission}")
-                    return {
-                        "endpoint": asset_endpoint,
-                        "payload": asset_payload,
-                        "submission": asset_submission,
-                        "task_id": task_id,
-                    }
+                asset_submission: dict[str, Any] = {}
+                for asset_attempt in range(4):
+                    if asset_attempt > 0:
+                        time.sleep(8 * asset_attempt)
+                    asset_submission = post_json_with_retries(
+                        url=asset_endpoint,
+                        payload=asset_payload,
+                        headers=headers,
+                        timeout=settings.video_poll_timeout,
+                        retries=2,
+                        retry_delay_sec=6,
+                    )
+                    last_submission = asset_submission
+                    if asset_submission.get("successful", False) and _response_code(asset_submission) == 0:
+                        task_id = str(((asset_submission.get("data", {}) if isinstance(asset_submission.get("data", {}), dict) else {}) or {}).get("task_id", "")).strip()
+                        if not task_id:
+                            raise RuntimeError(f"视频任务提交返回缺少 task_id: {asset_submission}")
+                        return {
+                            "endpoint": asset_endpoint,
+                            "payload": asset_payload,
+                            "submission": asset_submission,
+                            "task_id": task_id,
+                        }
+                    if _is_asset_processing_rejection(asset_submission):
+                        continue
+                    if _is_privacy_rejection(asset_submission):
+                        break
+                    candidate_errors.append(f"asset_submission_failed[{','.join(candidate.get('image_urls', []))}]: {asset_submission}")
+                    break
                 if _is_privacy_rejection(asset_submission):
                     continue
-                raise RuntimeError(f"视频任务提交失败: {asset_submission}")
+                candidate_errors.append(f"asset_submission_failed[{','.join(candidate.get('image_urls', []))}]: {asset_submission}")
+                continue
             continue
         if not _is_privacy_rejection(submission):
-            raise RuntimeError(f"视频任务提交失败: {submission}")
-    raise RuntimeError(f"视频任务提交失败: {last_submission}")
+            candidate_errors.append(f"submission_failed[{','.join(candidate.get('image_urls', []))}]: {submission}")
+            continue
+    error_suffix = f" | candidate_errors={' || '.join(candidate_errors[:8])}" if candidate_errors else ""
+    raise RuntimeError(f"视频任务提交失败: {last_submission}{error_suffix}")
 
 
 def _poll_video_task(task_id: str, segment: dict[str, Any], settings) -> dict[str, Any]:

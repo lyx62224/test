@@ -73,6 +73,69 @@ def build_extract_structure_prompts(raw_text: str, segments: list[dict], seed_se
     return system_prompt, user_prompt
 
 
+def build_scene_dedup_audit_prompts(structure: dict) -> tuple[str, str]:
+    schema_hint = {
+        "scene_decisions": [
+            {
+                "name": "原始场景名",
+                "canonical_name": "审计后的规范场景名",
+                "merge_with": "若需并入另一场景，则写目标场景名；否则留空",
+                "confidence": "high|medium|low",
+                "reason": "为什么应合并或不合并",
+            }
+        ]
+    }
+    scene_records = []
+    for scene in structure.get("scenes", []):
+        if not isinstance(scene, dict):
+            continue
+        scene_name = str(scene.get("name", "")).strip()
+        if not scene_name:
+            continue
+        related_segments = [
+            {
+                "index": int(segment.get("index", 0) or 0),
+                "title": str(segment.get("title", "")).strip(),
+                "present_characters": segment.get("present_characters", []),
+                "core_action": str(segment.get("core_action", "")).strip(),
+                "space_anchor": str(segment.get("space_anchor", "")).strip(),
+                "raw_text": str(segment.get("raw_text", "")).strip(),
+            }
+            for segment in structure.get("segments", [])
+            if isinstance(segment, dict) and str(segment.get("scene_name", "")).strip() == scene_name
+        ]
+        scene_records.append(
+            {
+                "name": scene_name,
+                "description": str(scene.get("description", "")).strip(),
+                "anchor_type": str(scene.get("anchor_type", "")).strip(),
+                "semantic_family": str(scene.get("semantic_family", "")).strip(),
+                "segments": scene.get("segments", []),
+                "characters": scene.get("characters", []),
+                "related_segments": related_segments,
+            }
+        )
+
+    system_prompt = (
+        "你是影视场景拆分后的去重审计器。"
+        "你的任务是判断哪些 scene 实际上是同一个物理场景，只是名字漂移、叙事焦点变化或泛称/专名混用。"
+        "输出必须是纯 JSON。"
+        "不要因为戏剧任务不同就拆成两个场景；只看物理空间是否相同。"
+    )
+    user_prompt = (
+        "请审计以下 scene 列表，判断是否存在应合并的同一物理场景。\n\n"
+        "要求：\n"
+        "1. 只有在明确属于同一个物理场景时才合并，例如同一个包间、同一个门前、同一个前厅，只是机位或叙事重心变化。\n"
+        "2. 如果只是同属一个建筑但物理空间不同，例如门前、前厅、二楼包间、一楼观众席，绝对不能合并。\n"
+        "3. 如果只是名字一个更具体、一个更泛，但文本事实指向同一空间，可以把它们并到更具体的 canonical_name。\n"
+        "4. 如果拿不准，就不要合并，confidence 写 low 或 medium，canonical_name 保持原名。\n"
+        "5. merge_with 只在明确应并入另一个已存在场景时填写；否则留空。\n\n"
+        f"期望 JSON：{json.dumps(schema_hint, ensure_ascii=False)}\n\n"
+        f"待审计场景：\n{json.dumps(scene_records, ensure_ascii=False)[:24000]}"
+    )
+    return system_prompt, user_prompt
+
+
 def build_character_prompts_prompts(structure: dict, seed_sections: dict[str, dict[str, str]]) -> tuple[str, str]:
     schema_hint = {
         "characters": [
@@ -269,7 +332,11 @@ def build_scene_image_grounding_prompts(scene: dict) -> tuple[str, str]:
     return system_prompt, user_prompt
 
 
-def build_segment_image_grounding_prompts(segment: dict, scene: dict) -> tuple[str, str]:
+def build_segment_image_grounding_prompts(
+    segment: dict,
+    scene: dict,
+    previous_segment: dict | None = None,
+) -> tuple[str, str]:
     schema_hint = {
         "segment": {
             "index": 1,
@@ -306,18 +373,35 @@ def build_segment_image_grounding_prompts(segment: dict, scene: dict) -> tuple[s
         "space_anchor": segment.get("space_anchor", ""),
         "camera_rule": segment.get("camera_rule", ""),
         "timeline": segment.get("timeline", []),
+        "raw_text": segment.get("raw_text", ""),
+        "dialogue_turns": segment.get("dialogue_turns", []),
+        "continuity_lock": segment.get("continuity_lock", ""),
+        "forbidden_changes": segment.get("forbidden_changes", ""),
         "blocking_notes": segment.get("blocking_notes", []),
         "blocking_layout": segment.get("blocking_layout", {}),
     }
     scene_excerpt = {
         "name": scene.get("name", ""),
+        "description": scene.get("description", ""),
         "layout": scene.get("layout", {}),
         "visual_logic": scene.get("visual_logic", []),
     }
+    previous_excerpt = None
+    if isinstance(previous_segment, dict):
+        previous_excerpt = {
+            "index": previous_segment.get("index", 0),
+            "scene_name": previous_segment.get("scene_name", ""),
+            "present_characters": previous_segment.get("present_characters", []),
+            "core_action": previous_segment.get("core_action", ""),
+            "timeline": previous_segment.get("timeline", []),
+            "continuity_lock": previous_segment.get("continuity_lock", ""),
+            "blocking_layout": previous_segment.get("blocking_layout", {}),
+        }
     system_prompt = (
         "你是 image-grounded segment blocking calibrator。"
-        "你会看到一张已经生成完成的场景图，以及一个 segment 的 blocking 草稿。"
-        "你的任务是根据真实像素关系修正这个段落的 overlay 落点，让它既符合当前段的动作语义，又符合图上的门位、桌位、椅位和净空区。"
+        "你会看到一张已经生成完成的空场景图，以及一个 segment 的 blocking 草稿。"
+        "你的任务是根据当前段剧本、上一段连续性信息和真实像素关系，修正这个段落的 overlay 落点，让它既符合当前段动作语义，又符合图上的门位、桌位、椅位和净空区。"
+        "你要直接返回这一段所有在场人物的人物框，不是返回抽象槽位。"
         "输出必须是纯 JSON。"
         "x/y 表示 overlay 框中心。"
     )
@@ -325,14 +409,127 @@ def build_segment_image_grounding_prompts(segment: dict, scene: dict) -> tuple[s
         "请基于提供的场景图片，校准这一个 segment 的 blocking overlay。\n\n"
         "要求：\n"
         "1. 只校准当前段的 layout，不要补写其他段落。\n"
-        "2. 若当前段没有明确离椅或离门动作，优先保持既有语义，只把框贴到图上真正可读的支点位置。\n"
-        "3. 桌后坐姿角色必须贴合图上椅背后的半身槽位，而不是落在桌面道具区。\n"
-        "4. 门口角色应落在门内侧或门槛边的可站立净空区，不要漂到门外雨幕中央或空白地面。\n"
-        "5. 如果图像与草稿冲突，以图上的真实空间锚点为准修正坐标，但不要发明新的剧情移动。\n"
-        "6. 不新增角色；仅在当前段确有明确跨区移动时保留箭头，否则去掉箭头。\n\n"
+        "2. 当前段 present_characters 里出现的每个人都必须返回一个 entry，label 必须与角色名一致，不要漏人，不要新增人。\n"
+        "2.1 不允许把同一个角色自行拆成子标签或方位标签。例如 present_characters 只有“保镖”，就只能返回一个 label=“保镖”的群组框，不能私自改成“保镖前左”“保镖前右”。\n"
+        "3. 这张图是空场景底图，不含人物；你必须依据剧本动作、对白关系、前后段连续性和图上真实空间结构，自己判断人物应落在哪些可执行位置。\n"
+        "4. 若当前段与上一段是同一物理场景，且剧本没有明确写出起身、落座、进门、出门、绕行、逼近、后退、换边等动作，则左右位置、前后层级和主要支点应尽量保持连续，不要无故换位。\n"
+        "5. 桌后坐姿角色必须贴合图上椅背后的半身槽位，而不是落在桌面道具区；support_anchor 应优先写 chair，relative_to 应优先写 chair 或 chair_back。\n"
+        "6. 门口角色应落在门内侧或门槛边的可站立净空区，不要漂到门外雨幕中央或空白地面。\n"
+        "7. 如果图像与草稿冲突，以图上的真实空间锚点为准修正坐标，但不要发明新的剧情移动。\n"
+        "8. 框的用途是后续直接叠加到原图上生成站位图，所以每个框都必须是可执行的人物框：尺寸与深度一致、不会互相完全重叠、不会压到明显不可站立的家具表面。\n"
+        "9. 如果是多人对话，必须让视线关系、左右对位和主次层级可读；不要把所有人堆在中轴线上。\n"
+        "10. 仅在当前段剧本里确有明确跨区移动时保留箭头，否则去掉箭头。\n"
+        "11. facing 必须服务于剧情动作而不是服务于出脸。如果人物是在进门、出门、上楼、带路、跟随、逼近、撤离、转身离开，身体朝向、脚步方向、移动矢量与目的地必须一致；禁止倒着走、侧滑、身体朝镜头但脚步往反方向移动。\n"
+        "12. 除非剧本明确写出人物回头看人、停步正面对话、回眸、被拦住后转身、或镜头主任务本来就是正面表情展示，否则不要为了看清脸而把人物强行转向镜头。\n"
+        "13. grounding_notes 里要明确说明：你主要参考了哪几个图像锚点、是否沿用了上一段站位、哪位人物是坐姿/门位/桌前站位，以及有移动的人物最终朝向和目的地是什么。\n\n"
         f"期望 JSON：{json.dumps(schema_hint, ensure_ascii=False)}\n\n"
         f"当前场景 canonical：\n{json.dumps(scene_excerpt, ensure_ascii=False)[:12000]}\n\n"
-        f"当前 segment：\n{json.dumps(segment_excerpt, ensure_ascii=False)[:16000]}"
+        f"上一段连续性参考：\n{json.dumps(previous_excerpt, ensure_ascii=False)[:12000] if previous_excerpt else '无'}\n\n"
+        f"当前 segment：\n{json.dumps(segment_excerpt, ensure_ascii=False)[:18000]}"
+    )
+    return system_prompt, user_prompt
+
+
+def build_scene_sequence_image_grounding_prompts(
+    segments: list[dict],
+    scene: dict,
+) -> tuple[str, str]:
+    schema_hint = {
+        "segments": [
+            {
+                "index": 1,
+                "grounding_notes": ["基于图片校准后的说明"],
+                "layout": {
+                    "camera": {"x": 0.50, "y": 0.86},
+                    "notes": ["校准后的段落站位说明"],
+                    "entries": [
+                        {
+                            "label": "角色A",
+                            "x": 0.50,
+                            "y": 0.60,
+                            "w": 0.10,
+                            "h": 0.22,
+                            "posture": "坐|站|蹲",
+                            "support_anchor": "chair|ground|other",
+                            "layer": "foreground|midground|background",
+                            "side": "left|center|right",
+                            "relative_to": "door|table|chair|chair_back|central_anchor|other",
+                            "facing": "toward_character|toward_camera|toward_door|other",
+                            "reason": "根据图像重新确认后的落点原因",
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+    scene_excerpt = {
+        "name": scene.get("name", ""),
+        "description": scene.get("description", ""),
+        "layout": scene.get("layout", {}),
+        "visual_logic": scene.get("visual_logic", []),
+    }
+    sequence_excerpt = []
+    previous_segment = None
+    for segment in segments:
+        segment_excerpt = {
+            "index": segment.get("index", 0),
+            "scene_name": segment.get("scene_name", ""),
+            "title": segment.get("title", ""),
+            "present_characters": segment.get("present_characters", []),
+            "absolute_subject": segment.get("absolute_subject", ""),
+            "core_action": segment.get("core_action", ""),
+            "space_anchor": segment.get("space_anchor", ""),
+            "camera_rule": segment.get("camera_rule", ""),
+            "timeline": segment.get("timeline", []),
+            "raw_text": segment.get("raw_text", ""),
+            "dialogue_turns": segment.get("dialogue_turns", []),
+            "continuity_lock": segment.get("continuity_lock", ""),
+            "forbidden_changes": segment.get("forbidden_changes", ""),
+            "blocking_notes": segment.get("blocking_notes", []),
+            "blocking_layout": segment.get("blocking_layout", {}),
+            "previous_same_scene_segment": (
+                {
+                    "index": previous_segment.get("index", 0),
+                    "present_characters": previous_segment.get("present_characters", []),
+                    "core_action": previous_segment.get("core_action", ""),
+                    "timeline": previous_segment.get("timeline", []),
+                    "continuity_lock": previous_segment.get("continuity_lock", ""),
+                    "blocking_layout": previous_segment.get("blocking_layout", {}),
+                }
+                if isinstance(previous_segment, dict)
+                else None
+            ),
+        }
+        sequence_excerpt.append(segment_excerpt)
+        previous_segment = segment
+
+    system_prompt = (
+        "你是 image-grounded scene sequence blocking calibrator。"
+        "你会看到一张已经生成完成的空场景图，以及该场景内连续多个 segment 的 blocking 草稿。"
+        "你的任务是只看这一张图，统一理解门位、桌位、椅位、净空区，再一次性返回这一组连续段的人物框。"
+        "你必须在同一场景的连续段之间保持人物左右位置、前后层级和主要支点的连续性，除非剧本明确写出换位、起身、落座、进门、出门、绕行、逼近、后退。"
+        "输出必须是纯 JSON。"
+        "x/y 表示 overlay 框中心。"
+    )
+    user_prompt = (
+        "请基于提供的场景图片，统一校准同一物理场景内连续多个 segment 的 blocking overlay。\n\n"
+        "要求：\n"
+        "1. 只处理当前这一组 scene sequence，不要补写其他场景。\n"
+        "2. 每个 segment 都必须返回一个对象，index 必须对应输入段号。\n"
+        "3. 每个 segment 里，present_characters 出现的每个人都必须返回一个 entry，label 必须与角色名一致，不要漏人，不要新增人。\n"
+        "4. 不允许把同一个角色自行拆成子标签或方位标签。例如 present_characters 只有“保镖”，就只能返回一个 label=“保镖”的群组框。\n"
+        "5. 这张图是空场景底图，不含人物；你必须依据每段剧本动作、对白关系、上一段同场景连续性和图上真实空间结构，判断人物应落在哪些可执行位置。\n"
+        "6. 如果连续两段没有明确换位动作，就优先沿用上一段主要站位，只做最小必要微调；不要为每一段都重画一套新位置。\n"
+        "7. 桌后坐姿角色必须贴合图上椅背后的半身槽位；support_anchor 应优先写 chair，relative_to 应优先写 chair 或 chair_back。\n"
+        "8. 门口角色应落在门内侧或门槛边的可站立净空区，不要漂到门外雨幕或空白地面。\n"
+        "9. 如果是多人对话，必须让视线关系、左右对位和主次层级可读；不要把所有人堆在中轴线上。\n"
+        "10. 仅在某一段剧本里确有明确跨区移动时保留箭头，否则去掉箭头。\n"
+        "11. 一旦某段存在进门、出门、上楼、带路、跟随、逼近、撤离等明确位移动作，该段人物的 facing 必须与目的地方向一致；禁止倒着走、逆向滑步、身体朝镜头但脚步向反方向。\n"
+        "12. 除非剧本明确要求回头、停住正面对话或正面表情展示，否则不要为了出脸而让人物朝镜头；连续段里应优先保证移动逻辑和空间承接可信。\n"
+        "13. grounding_notes 里要明确说明：这一组连续段共用了哪些图像锚点，哪些段延续了上一段站位，哪些段因为明确动作发生了变化，以及变化段的人物最终目的地和身体朝向。\n\n"
+        f"期望 JSON：{json.dumps(schema_hint, ensure_ascii=False)}\n\n"
+        f"当前场景 canonical：\n{json.dumps(scene_excerpt, ensure_ascii=False)[:12000]}\n\n"
+        f"当前连续段序列：\n{json.dumps(sequence_excerpt, ensure_ascii=False)[:26000]}"
     )
     return system_prompt, user_prompt
 
@@ -348,6 +545,7 @@ def build_segment_blocking_prompts(structure: dict) -> tuple[str, str]:
         "layout 中的 x/y 表示 overlay 框的中心点，不是脚底点。"
         "如果人物是在桌后椅位上坐着完成表演，relative_to 应优先写 chair 或 chair_back，而不是泛化成 table。"
         "如果当前段与上一段处于同一物理场景，且剧本没有明确写出人物换位、跨区移动、起身、入门、离门、绕桌、逼近、后退等动作，则应尽量复用上一段的站位，不要为了细微情绪变化重画一张新 blocking。"
+        "如果人物存在明确移动，人物朝向必须服从动作目标与路径，不得为了出脸而破坏移动逻辑。"
         "输出必须是纯 JSON。"
     )
     user_prompt = (
@@ -360,7 +558,9 @@ def build_segment_blocking_prompts(structure: dict) -> tuple[str, str]:
         "5. 坐姿人物如果 support_anchor=chair，框中心必须压在可见椅位上的躯干中心，并体现桌面遮挡，不要把坐姿框落到地板中央。\n"
         "6. 如果人物是在桌后椅位完成当前表演，relative_to 优先写 chair 或 chair_back，不要偷懒写成 table；reason 中要明确桌沿以上的半身遮挡与椅背支点。\n"
         "7. 如果 scene canonical layout 已经确认了门位、桌位、椅位关系，本段不能无故把门改成后墙门，也不能让桌后人物离开椅位却仍声称自己坐着。\n"
-        "8. notes 和 llm_reasoning 里要明确这段的主时刻、空间承接和连续性风险。\n\n"
+        "8. 若剧本存在进门、出门、上楼、带路、跟随、逼近、后退、撤离等明确位移动作，facing 与箭头方向必须和目的地一致；禁止倒着走、侧滑、身体朝镜头但脚步向反方向。\n"
+        "9. 除非剧本明确要求人物回头、停步面对另一人或正面情绪展示，不要为了出脸把人物强行朝向镜头；镜头可看见人物侧脸、背身或肩背，只要动作逻辑成立。\n"
+        "10. notes 和 llm_reasoning 里要明确这段的主时刻、空间承接、人物面向何处以及连续性风险。\n\n"
         f"期望 JSON：{json.dumps(schema_hint, ensure_ascii=False)}\n\n"
         f"知识库补充上下文：\n{kb_segment_digest(structure)}\n\n"
         f"场景与段落结构：\n{json.dumps(structure, ensure_ascii=False)[:26000]}"
@@ -389,10 +589,12 @@ def build_segment_blocking_audit_prompts(structure: dict, draft_payload: dict) -
         "5. 如果人物是桌后坐姿且草稿写成了 relative_to=table，应改成 chair 或 chair_back，并在 reason 中明确椅背支点与桌面遮挡。\n"
         "6. 不要新增无根据移动；没有明确跨区域移动就去掉箭头。\n"
         "7. 检查该段是否真的只有一个主时刻、一个可执行空间状态；如果草稿把起始状态、过渡动作、结果状态混在一起，要收敛成单一主时刻。\n"
-        "8. 检查 notes、reason、state_signature 是否足够具体，是否明确回答了人物靠什么支点表演、面向谁、停在哪里、为什么停在那里；如果仍然抽象，必须写入 audit_findings 和 unsatisfied_standards。\n"
-        "9. 检查 continuity_risks 是否覆盖跨段衔接风险，例如左右关系漂移、门内外位置跳变、坐站状态跳变、道具占位冲突、前后层级跳变。\n"
-        "10. 如果仅靠当前剧本与 canonical layout 仍不足以把这段讲清楚，必须在 kb_supplement_needs 中明确写出需要补充的知识库域和原因，例如 scene_space、blocking_staging_action、editing_continuity、cinematography、lighting_color、character_performance、production_design。\n"
-        "11. 若草稿已经清楚可执行，clarity_assessment 写 clear；若本轮可修复但原稿不够清楚，写 needs_repair；若即使修正后仍缺少关键信息，写 under_specified，并把缺口写进 kb_supplement_needs。\n\n"
+        "8. 检查有移动的人物是否真的朝向目的地：进门就应朝门内与室内纵深，上楼就应朝楼梯或被引导方向，跟随就应朝前行路线；禁止倒着走、逆向滑行、身体朝镜头但脚步往反方向。若发现这种错误，必须修正并写入 audit_findings。\n"
+        "9. 检查草稿是否存在“为了出脸而朝镜头”的偏置；若剧本并未要求正面露出，不得把 facing 默认写成 toward_camera。若发现这种错误，必须修正并写入 unsatisfied_standards。\n"
+        "10. 检查 notes、reason、state_signature 是否足够具体，是否明确回答了人物靠什么支点表演、面向谁、停在哪里、为什么停在那里；如果仍然抽象，必须写入 audit_findings 和 unsatisfied_standards。\n"
+        "11. 检查 continuity_risks 是否覆盖跨段衔接风险，例如左右关系漂移、门内外位置跳变、坐站状态跳变、道具占位冲突、前后层级跳变、人物朝向与移动方向跳变。\n"
+        "12. 如果仅靠当前剧本与 canonical layout 仍不足以把这段讲清楚，必须在 kb_supplement_needs 中明确写出需要补充的知识库域和原因，例如 scene_space、blocking_staging_action、editing_continuity、cinematography、lighting_color、character_performance、production_design。\n"
+        "13. 若草稿已经清楚可执行，clarity_assessment 写 clear；若本轮可修复但原稿不够清楚，写 needs_repair；若即使修正后仍缺少关键信息，写 under_specified，并把缺口写进 kb_supplement_needs。\n\n"
         f"期望 JSON：{json.dumps(schema_hint, ensure_ascii=False)}\n\n"
         f"结构化中间层：\n{json.dumps(structure, ensure_ascii=False)[:22000]}\n\n"
         f"待审计草稿：\n{json.dumps(draft_payload, ensure_ascii=False)[:22000]}"
@@ -413,6 +615,7 @@ def build_seedance_storyboard_prompts(structure: dict, manifest: dict, style_ref
         "你的任务是根据结构化剧本、scene layout、segment blocking、知识库增强信息和风格参考，直接生成视频提示词的结构化 JSON。"
         "不要依赖固定 action_mode、固定镜头模板、固定门规则、固定姿态默认值。"
         "必须由你主动判断：人物姿态、朝向、前后层级、主光源、门和结果状态、对白时刻、动作承接、空间锚点、禁止变化。"
+        "如果人物存在明确移动，人物朝向、脚步方向、镜头观察方向和最终目的地必须彼此兼容；不要为了露出正脸而牺牲移动逻辑。"
         "如果已经提供人物参考图、场景参考图、站位图，你必须把它们写入 reference_bindings，并在 reference_usage 中明确各自约束职责。"
         "输出必须是纯 JSON。"
     )
@@ -427,7 +630,10 @@ def build_seedance_storyboard_prompts(structure: dict, manifest: dict, style_ref
         "6. 每段都必须输出 reference_bindings。如果某段已经给出人物参考图、场景参考图、站位图，就要按提供的绑定原样写出，不要改名，不要省略。\n"
         "7. reference_usage 必须明确说明：人物长相服装跟谁，空间结构跟谁，人物左右/前后层级/站位关系跟谁。\n"
         "8. 人物一致性优先级最高。凡是 present_characters 里出现的人物，都必须严格服从 reference_bindings.character_refs 中对应参考图，不得换脸、改发型、改服装系统。\n"
-        "9. 对空间定位的表述必须点名参考图：人物站位跟哪一张站位图，空间结构跟哪一张场景图，人物外观跟哪一张人物图。\n\n"
+        "9. 对空间定位的表述必须点名参考图：人物站位跟哪一张站位图，空间结构跟哪一张场景图，人物外观跟哪一张人物图。\n"
+        "10. 若某段存在进门、出门、上楼、带路、跟随、逼近、撤离等动作，movement_rule 必须写清起点、终点、路径与最终停位，且人物身体朝向要与目的地一致；禁止倒着走、逆向滑步、身体朝镜头但脚往反方向。\n"
+        "11. 除非剧本明确要求人物回头、停步对视、正面情绪展示，否则不要为了出脸而让人物面向镜头。镜头可以拍侧脸、背身、肩背或斜侧，只要戏剧动作和空间逻辑更合理。\n"
+        "12. camera 不得与 movement_rule 打架：如果人物正往门里走，镜头可以观察其入门，但不能把他写成朝镜头走；如果人物被带向楼上或室内深处，镜头可以跟拍或侧拍，但不能把他写成倒着退行。\n\n"
         f"期望 JSON：{json.dumps(schema_hint, ensure_ascii=False)}\n\n"
         f"逐段参考图绑定计划：\n{reference_plan_excerpt[:22000]}\n\n"
         f"manifest 摘要：\n{manifest_excerpt}\n\n"
@@ -469,8 +675,10 @@ def build_seedance_storyboard_audit_prompts(structure: dict, manifest: dict, sty
         "8. 检查跨段衔接是否成立：相邻段之间是否保留人物站位、场景结构、角色状态和主光方向的一致性，除非剧本明确要求变化。\n"
         "9. 检查 reference_bindings 是否齐全，是否明确写出了人物参考图、场景参考图、站位图对应的标识或文件；reference_usage 是否明确规定各参考图的职责。如果给了绑定计划却没写进草稿，要补上。\n"
         "10. 对每一段都要明确写清：人物定位参考哪张人物图，空间定位参考哪张场景图，左右/前后/高低层级参考哪张站位图。不能只写“参考图为准”这种空话。\n"
-        "11. 对于仍然模糊的部分，不要只说“需要更清楚”；必须在 kb_supplement_needs 中指明需要补充的知识库域，例如 editing_continuity、blocking_staging_action、scene_space、cinematography、lighting_color、character_performance、production_design、story_dramaturgy，并说明为什么。\n"
-        "12. 若草稿整体已经清楚可执行，clarity_assessment 写 clear；若本轮可以修到可执行，写 needs_repair；若修完仍存在知识缺口，写 under_specified，并把缺口保留下来。\n\n"
+        "11. 检查有移动的人物是否真的朝向其目的地：进门就朝门里与室内深处，上楼就朝楼梯或被引导方向，跟随就朝前进路线；禁止倒着走、逆向滑步、身体朝镜头但脚向反方向。如果草稿存在此问题，必须修正并记入 audit。\n"
+        "12. 检查是否存在‘为了出脸而朝镜头’的隐性偏置；若剧本并未要求正面露出，就不能把人物默认写成面对镜头。镜头应服从剧情动作，而不是反过来扭曲人物朝向。\n"
+        "13. 对于仍然模糊的部分，不要只说“需要更清楚”；必须在 kb_supplement_needs 中指明需要补充的知识库域，例如 editing_continuity、blocking_staging_action、scene_space、cinematography、lighting_color、character_performance、production_design、story_dramaturgy，并说明为什么。\n"
+        "14. 若草稿整体已经清楚可执行，clarity_assessment 写 clear；若本轮可以修到可执行，写 needs_repair；若修完仍存在知识缺口，写 under_specified，并把缺口保留下来。\n\n"
         f"期望 JSON：{json.dumps(schema_hint, ensure_ascii=False)}\n\n"
         f"逐段参考图绑定计划：\n{reference_plan_excerpt[:22000]}\n\n"
         f"manifest 摘要：\n{manifest_excerpt}\n\n"

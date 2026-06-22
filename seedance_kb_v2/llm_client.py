@@ -157,13 +157,15 @@ class LLMClient:
         payload = {
             "model": self.config.model,
             "temperature": temperature,
-            **({"response_format": {"type": "json_object"}} if response_json else {}),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
+        if response_json:
+            payload["response_format"] = {"type": "json_object"}
         last_error: Exception | None = None
+        attempted_without_response_format = False
         for attempt in range(self.config.max_retries):
             try:
                 response = requests.post(
@@ -186,6 +188,12 @@ class LLMClient:
                 requests.exceptions.SSLError,
             ) as exc:
                 last_error = exc
+                if response_json and isinstance(exc, requests.exceptions.HTTPError):
+                    status_code = getattr(exc.response, "status_code", 0)
+                    if status_code == 400 and not attempted_without_response_format and "response_format" in payload:
+                        payload.pop("response_format", None)
+                        attempted_without_response_format = True
+                        continue
                 retryable_http = isinstance(exc, requests.exceptions.HTTPError) and getattr(exc.response, "status_code", 0) in {408, 429, 500, 502, 503, 504}
                 if isinstance(exc, requests.exceptions.HTTPError) and not retryable_http:
                     raise

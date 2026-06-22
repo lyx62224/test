@@ -10,6 +10,7 @@ from .normalizers import coalesce_physical_scenes_v2, normalize_scene_visuals_v2
 from .prompts import (
     build_character_prompts_prompts,
     build_extract_structure_prompts,
+    build_scene_dedup_audit_prompts,
     build_scene_visuals_audit_prompts,
     build_scene_visuals_prompts,
     build_seedance_storyboard_audit_prompts,
@@ -17,6 +18,7 @@ from .prompts import (
     build_segment_blocking_audit_prompts,
     build_segment_blocking_prompts,
 )
+from .utils import uniq_strings
 
 
 def attach_character_prompts_v2(structure: dict, payload: dict) -> dict:
@@ -55,6 +57,72 @@ def merge_scene_visuals_v2(structure: dict, payload: dict) -> dict:
         merged_scenes.append(current)
     structure["scenes"] = merged_scenes
     structure["llm_scene_visuals_v2"] = payload.get("scenes", [])
+    return structure
+
+
+def apply_scene_dedup_audit_v2(structure: dict, payload: dict) -> dict:
+    decisions = payload.get("scene_decisions", []) if isinstance(payload.get("scene_decisions", []), list) else []
+    rename_map: dict[str, str] = {}
+    confidence_map: dict[str, str] = {}
+    for item in decisions:
+        if not isinstance(item, dict):
+            continue
+        name = clean_field_text(item.get("name", ""))
+        canonical_name = clean_field_text(item.get("canonical_name", ""))
+        confidence = clean_field_text(item.get("confidence", "")).lower()
+        if not name or not canonical_name:
+            continue
+        rename_map[name] = canonical_name
+        confidence_map[name] = confidence
+
+    merged_scenes_by_name: dict[str, dict] = {}
+    for scene in structure.get("scenes", []):
+        if not isinstance(scene, dict):
+            continue
+        current = dict(scene)
+        original_name = clean_field_text(current.get("name", ""))
+        if not original_name:
+            continue
+        canonical_name = rename_map.get(original_name, original_name)
+        confidence = confidence_map.get(original_name, "")
+        if canonical_name != original_name and confidence not in {"high", "medium"}:
+            canonical_name = original_name
+        current["name"] = canonical_name
+        aliases = [clean_field_text(item) for item in (current.get("aliases", []) or []) if clean_field_text(item)]
+        if canonical_name != original_name:
+            aliases.append(original_name)
+        current["aliases"] = uniq_strings(aliases)
+
+        existing = merged_scenes_by_name.get(canonical_name)
+        if existing is None:
+            merged_scenes_by_name[canonical_name] = current
+            continue
+        existing["segments"] = sorted(set(list(existing.get("segments", [])) + list(current.get("segments", []))))
+        existing["characters"] = uniq_strings(list(existing.get("characters", [])) + list(current.get("characters", [])))
+        existing["aliases"] = uniq_strings(list(existing.get("aliases", [])) + list(current.get("aliases", [])))
+        if len(clean_field_text(current.get("description", ""))) > len(clean_field_text(existing.get("description", ""))):
+            existing["description"] = current.get("description", "")
+        if len(clean_field_text(current.get("anchor_type", ""))) > len(clean_field_text(existing.get("anchor_type", ""))):
+            existing["anchor_type"] = current.get("anchor_type", "")
+        if len(clean_field_text(current.get("semantic_family", ""))) > len(clean_field_text(existing.get("semantic_family", ""))):
+            existing["semantic_family"] = current.get("semantic_family", "")
+
+    updated_segments: list[dict] = []
+    for segment in structure.get("segments", []):
+        if not isinstance(segment, dict):
+            continue
+        current = dict(segment)
+        original_scene_name = clean_field_text(current.get("scene_name", ""))
+        canonical_name = rename_map.get(original_scene_name, original_scene_name)
+        confidence = confidence_map.get(original_scene_name, "")
+        if canonical_name != original_scene_name and confidence in {"high", "medium"}:
+            current["scene_name"] = canonical_name
+            current["scene_alias_original"] = original_scene_name
+        updated_segments.append(current)
+
+    structure["segments"] = updated_segments
+    structure["scenes"] = sorted(merged_scenes_by_name.values(), key=lambda item: min(item.get("segments", []) or [999999]))
+    structure["scene_dedup_audit_v2"] = payload if isinstance(payload, dict) else {}
     return structure
 
 
@@ -294,6 +362,9 @@ def build_bundle_v2(
 
     structure = extract_structure_v2(raw_text, segments, seed_sections, llm)
     structure = coalesce_physical_scenes_v2(structure)
+    system_prompt, user_prompt = build_scene_dedup_audit_prompts(structure)
+    scene_dedup_audit = llm.request(system_prompt=system_prompt, user_prompt=user_prompt, response_json=True, temperature=0.1)
+    structure = apply_scene_dedup_audit_v2(structure, scene_dedup_audit if isinstance(scene_dedup_audit, dict) else {})
     structure = enrich_structure_with_kb(structure, top_k=max(8, kb_top_k))
     if progress_callback:
         progress_callback("structure_kb", structure)

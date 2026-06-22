@@ -63,68 +63,6 @@ LOCAL_ANCHOR_TOKENS = (
     "室内",
 )
 
-COMMON_SCENE_SUFFIXES = (
-    "一楼观众席侧面",
-    "一楼观众席",
-    "二楼包间",
-    "内部营业区",
-    "门前街道路段",
-    "门前街道",
-    "街道路段",
-    "门前",
-    "门口",
-    "前厅",
-    "大厅",
-    "街道",
-)
-
-GENERIC_VENUE_PREFIXES = (
-    "青楼",
-    "酒楼",
-    "饭店",
-    "客栈",
-    "茶馆",
-    "银行",
-    "医院",
-    "学校",
-    "警局",
-    "戏院",
-    "剧院",
-    "店铺",
-    "商铺",
-    "宅院",
-    "院子",
-    "旅馆",
-    "车站",
-    "码头",
-)
-
-SCENE_TOKEN_STOPWORDS = {
-    "场景",
-    "空间",
-    "镜头",
-    "人物",
-    "前景",
-    "背景",
-    "状态",
-    "位置",
-    "关系",
-    "动作",
-    "画面",
-    "夜景",
-    "内景",
-    "外景",
-    "二楼",
-    "一楼",
-    "门口",
-    "门前",
-    "包间",
-    "大厅",
-    "前厅",
-    "街道",
-    "观众席",
-}
-
 
 def _scene_text_blob(scene: dict[str, Any], segments_by_index: dict[int, dict[str, Any]]) -> str:
     parts = [clean_field_text(scene.get("name", "")), clean_field_text(scene.get("description", ""))]
@@ -146,46 +84,6 @@ def _scene_text_blob(scene: dict[str, Any], segments_by_index: dict[int, dict[st
 def _extract_scene_tokens(text: str, candidates: tuple[str, ...]) -> set[str]:
     normalized = re.sub(r"\s+", "", text)
     return {token for token in candidates if token and token in normalized}
-
-
-def _scene_suffix_key(name: str) -> str:
-    normalized_name = clean_field_text(name)
-    for suffix in COMMON_SCENE_SUFFIXES:
-        if normalized_name.endswith(suffix):
-            return suffix
-    return ""
-
-
-def _scene_prefix(name: str) -> str:
-    normalized_name = clean_field_text(name)
-    suffix = _scene_suffix_key(normalized_name)
-    if suffix and normalized_name.endswith(suffix):
-        return clean_field_text(normalized_name[: -len(suffix)])
-    return normalized_name
-
-
-def _is_generic_venue_prefix(prefix: str) -> bool:
-    normalized_prefix = clean_field_text(prefix)
-    return any(normalized_prefix == item or normalized_prefix.endswith(item) for item in GENERIC_VENUE_PREFIXES)
-
-
-def _scene_descriptor_terms(scene: dict[str, Any], segments_by_index: dict[int, dict[str, Any]]) -> set[str]:
-    text = "\n".join(
-        part
-        for part in [
-            clean_field_text(scene.get("name", "")),
-            clean_field_text(scene.get("description", "")),
-            clean_field_text(scene.get("anchor_type", "")),
-            clean_field_text(scene.get("semantic_family", "")),
-            _scene_text_blob(scene, segments_by_index),
-        ]
-        if part
-    )
-    terms = {token for token in re.findall(r"[\u4e00-\u9fff]{2,6}", text) if token not in SCENE_TOKEN_STOPWORDS}
-    prefix = _scene_prefix(clean_field_text(scene.get("name", "")))
-    if prefix:
-        terms.discard(prefix)
-    return terms
 
 
 def _should_merge_with_previous_scene(
@@ -213,43 +111,6 @@ def _should_merge_with_previous_scene(
         return False
 
     return len(previous_local & current_local) >= 2
-
-
-def _pick_more_specific_scene_name(name_a: str, name_b: str) -> str:
-    prefix_a = _scene_prefix(name_a)
-    prefix_b = _scene_prefix(name_b)
-    a_generic = _is_generic_venue_prefix(prefix_a)
-    b_generic = _is_generic_venue_prefix(prefix_b)
-    if a_generic != b_generic:
-        return name_b if a_generic else name_a
-    return name_a if len(name_a) >= len(name_b) else name_b
-
-
-def _should_merge_scene_alias(
-    existing_scene: dict[str, Any],
-    current_scene: dict[str, Any],
-    segments_by_index: dict[int, dict[str, Any]],
-) -> bool:
-    existing_name = clean_field_text(existing_scene.get("name", ""))
-    current_name = clean_field_text(current_scene.get("name", ""))
-    if not existing_name or not current_name or existing_name == current_name:
-        return False
-
-    existing_suffix = _scene_suffix_key(existing_name)
-    current_suffix = _scene_suffix_key(current_name)
-    if not existing_suffix or existing_suffix != current_suffix:
-        return False
-
-    existing_chars = set(existing_scene.get("characters", []) or [])
-    current_chars = set(current_scene.get("characters", []) or [])
-    if existing_chars and current_chars and not (existing_chars & current_chars):
-        return False
-
-    term_overlap = _scene_descriptor_terms(existing_scene, segments_by_index) & _scene_descriptor_terms(current_scene, segments_by_index)
-    generic_specific_pair = _is_generic_venue_prefix(_scene_prefix(existing_name)) != _is_generic_venue_prefix(_scene_prefix(current_name))
-    if generic_specific_pair and term_overlap:
-        return True
-    return len(term_overlap) >= 2
 
 
 def coalesce_physical_scenes_v2(structure: dict[str, Any]) -> dict[str, Any]:
@@ -284,34 +145,6 @@ def coalesce_physical_scenes_v2(structure: dict[str, Any]) -> dict[str, Any]:
         alias_map[scene_name] = scene_name
         merged_scenes.append(scene)
 
-    canonical_scenes: list[dict[str, Any]] = []
-    for scene in merged_scenes:
-        scene_name = clean_field_text(scene.get("name", ""))
-        target_scene = next(
-            (candidate for candidate in canonical_scenes if _should_merge_scene_alias(candidate, scene, segments_by_index)),
-            None,
-        )
-        if target_scene is None:
-            canonical_scenes.append(scene)
-            continue
-
-        target_name = clean_field_text(target_scene.get("name", ""))
-        preferred_name = _pick_more_specific_scene_name(target_name, scene_name)
-        if preferred_name != target_name:
-            alias_map[target_name] = preferred_name
-            target_scene["aliases"] = uniq_strings(list(target_scene.get("aliases", [])) + [target_name])
-            target_scene["name"] = preferred_name
-        alias_map[scene_name] = clean_field_text(target_scene.get("name", ""))
-        target_scene["segments"] = sorted(set(list(target_scene.get("segments", [])) + list(scene.get("segments", []))))
-        target_scene["characters"] = uniq_strings(list(target_scene.get("characters", [])) + list(scene.get("characters", [])))
-        target_scene["aliases"] = uniq_strings(list(target_scene.get("aliases", [])) + [scene_name] + list(scene.get("aliases", [])))
-        if len(clean_field_text(scene.get("description", ""))) > len(clean_field_text(target_scene.get("description", ""))):
-            target_scene["description"] = clean_field_text(scene.get("description", ""))
-        if len(clean_field_text(scene.get("semantic_family", ""))) > len(clean_field_text(target_scene.get("semantic_family", ""))):
-            target_scene["semantic_family"] = clean_field_text(scene.get("semantic_family", ""))
-        if len(clean_field_text(scene.get("anchor_type", ""))) > len(clean_field_text(target_scene.get("anchor_type", ""))):
-            target_scene["anchor_type"] = clean_field_text(scene.get("anchor_type", ""))
-
     updated_segments: list[dict[str, Any]] = []
     for segment in segments:
         current = dict(segment)
@@ -322,7 +155,7 @@ def coalesce_physical_scenes_v2(structure: dict[str, Any]) -> dict[str, Any]:
             current["scene_alias_original"] = original_scene_name
         updated_segments.append(current)
 
-    for scene in canonical_scenes:
+    for scene in merged_scenes:
         scene_name = scene["name"]
         scene_segments = [segment for segment in updated_segments if clean_field_text(segment.get("scene_name", "")) == scene_name]
         scene["segments"] = [int(segment.get("index", 0) or 0) for segment in scene_segments]
@@ -331,7 +164,7 @@ def coalesce_physical_scenes_v2(structure: dict[str, Any]) -> dict[str, Any]:
         )
 
     structure["segments"] = updated_segments
-    structure["scenes"] = canonical_scenes
+    structure["scenes"] = merged_scenes
     return structure
 
 

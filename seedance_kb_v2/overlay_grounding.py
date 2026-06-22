@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .compat import clean_field_text, clamp01
+from .compat import clean_field_text, clamp01, normalize_overlay_label
 from .llm_client import LLMClient
 from .normalizers import normalize_layout
+from .prompts import build_scene_sequence_image_grounding_prompts, build_segment_image_grounding_prompts
 from .utils import clamp_box, uniq_strings
 
 
@@ -173,6 +174,150 @@ def _merge_segment_grounding_from_scene_anchors(bundle: dict[str, Any]) -> dict[
     return bundle
 
 
+def _segment_grounding_item(segment_index: int, payload: dict[str, Any]) -> dict[str, Any]:
+    root = payload.get("segment", {}) if isinstance(payload.get("segment", {}), dict) else payload
+    notes = uniq_strings(list(root.get("grounding_notes", []) or root.get("notes", []) or []))
+    layout = normalize_layout(root.get("layout", {}) if isinstance(root.get("layout", {}), dict) else {})
+    return {
+        "index": int(root.get("index", 0) or segment_index),
+        "grounding_notes": notes,
+        "layout": layout,
+    }
+
+
+def _segment_grounding_items_from_sequence_payload(
+    payload: dict[str, Any],
+    expected_indexes: list[int],
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    roots = payload.get("segments", []) if isinstance(payload.get("segments", []), list) else []
+    for item in roots:
+        if not isinstance(item, dict):
+            continue
+        index = int(item.get("index", 0) or 0)
+        if index and index in expected_indexes:
+            items.append(_segment_grounding_item(index, item))
+    items.sort(key=lambda item: int(item.get("index", 0) or 0))
+    return items
+
+
+def _group_consecutive_segments_by_scene(segments: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    groups: list[list[dict[str, Any]]] = []
+    current_group: list[dict[str, Any]] = []
+    current_scene = ""
+    for segment in segments:
+        scene_name = clean_field_text(segment.get("scene_name", ""))
+        if not current_group or scene_name == current_scene:
+            current_group.append(segment)
+            current_scene = scene_name
+            continue
+        groups.append(current_group)
+        current_group = [segment]
+        current_scene = scene_name
+    if current_group:
+        groups.append(current_group)
+    return groups
+
+
+def _merge_entry_group(label: str, entries: list[dict[str, Any]], fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not entries:
+        return dict(fallback or {})
+    if len(entries) == 1:
+        merged = dict(entries[0])
+        merged["label"] = label
+        return merged
+
+    left = min(clamp01(float(entry.get("x", 0.5) or 0.5) - float(entry.get("w", 0.1) or 0.1) / 2.0) for entry in entries)
+    right = max(clamp01(float(entry.get("x", 0.5) or 0.5) + float(entry.get("w", 0.1) or 0.1) / 2.0) for entry in entries)
+    top = min(clamp01(float(entry.get("y", 0.5) or 0.5) - float(entry.get("h", 0.22) or 0.22) / 2.0) for entry in entries)
+    bottom = max(clamp01(float(entry.get("y", 0.5) or 0.5) + float(entry.get("h", 0.22) or 0.22) / 2.0) for entry in entries)
+
+    base = dict(fallback or entries[0])
+    base["label"] = label
+    base["x"] = clamp01((left + right) / 2.0)
+    base["y"] = clamp01((top + bottom) / 2.0)
+    base["w"] = clamp_box(right - left, 0.10)
+    base["h"] = clamp_box(bottom - top, 0.22)
+    base["reason"] = clean_field_text(base.get("reason", "")) or "由多个子站位合并为当前角色群组框"
+    return base
+
+
+def _coerce_layout_to_present_characters(
+    layout: dict[str, Any],
+    present_characters: list[str],
+    fallback_layout: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    normalized = normalize_layout(layout if isinstance(layout, dict) else {})
+    fallback = normalize_layout(fallback_layout if isinstance(fallback_layout, dict) else {})
+    allowed = [clean_field_text(item) for item in present_characters if clean_field_text(item)]
+    if not allowed:
+        return normalized, []
+
+    fallback_map = {
+        normalize_overlay_label(entry.get("label", "")): dict(entry)
+        for entry in fallback.get("entries", [])
+        if isinstance(entry, dict) and normalize_overlay_label(entry.get("label", ""))
+    }
+    matched: dict[str, list[dict[str, Any]]] = {label: [] for label in allowed}
+    repairs: list[str] = []
+
+    for entry in normalized.get("entries", []):
+        if not isinstance(entry, dict):
+            continue
+        raw_label = normalize_overlay_label(entry.get("label", ""))
+        if not raw_label:
+            continue
+        target = next((label for label in allowed if raw_label == label), None)
+        if target is None:
+            target = next((label for label in allowed if raw_label.startswith(label)), None)
+            if target and raw_label != target:
+                repairs.append(f"{raw_label}->{target}")
+        if target is None:
+            repairs.append(f"dropped:{raw_label}")
+            continue
+        current = dict(entry)
+        current["label"] = target
+        matched[target].append(current)
+
+    coerced_entries: list[dict[str, Any]] = []
+    for label in allowed:
+        merged = _merge_entry_group(label, matched.get(label, []), fallback_map.get(label))
+        if merged:
+            coerced_entries.append(merged)
+        elif label in fallback_map:
+            coerced_entries.append(dict(fallback_map[label]))
+
+    normalized["entries"] = coerced_entries
+    return normalize_layout(normalized), uniq_strings(repairs)
+
+
+def _merge_direct_segment_grounding(bundle: dict[str, Any], grounded_items: list[dict[str, Any]]) -> dict[str, Any]:
+    grounded_map = {int(item.get("index", 0) or 0): item for item in grounded_items if int(item.get("index", 0) or 0)}
+    updated_segments: list[dict[str, Any]] = []
+    merged_records: list[dict[str, Any]] = []
+    for segment in bundle.get("segments", []):
+        if not isinstance(segment, dict):
+            continue
+        current = dict(segment)
+        grounded = grounded_map.get(int(current.get("index", 0) or 0))
+        if grounded:
+            current["blocking_layout"] = grounded.get("layout", current.get("blocking_layout", {}))
+            current["image_grounding_notes"] = uniq_strings(
+                list(current.get("image_grounding_notes", []) or []) + list(grounded.get("grounding_notes", []) or [])
+            )
+        updated_segments.append(current)
+        merged_records.append(
+            {
+                "index": int(current.get("index", 0) or 0),
+                "grounding_notes": list(current.get("image_grounding_notes", []) or []),
+                "layout": current.get("blocking_layout", {}),
+            }
+        )
+    bundle["segments"] = updated_segments
+    bundle["llm_segment_image_grounding_v2"] = merged_records
+    return bundle
+
+
 def ground_overlays_from_scene_images_v2(
     bundle: dict[str, Any],
     manifest: dict[str, Any],
@@ -223,8 +368,138 @@ def ground_overlays_from_scene_images_v2(
     bundle = _merge_scene_grounding(bundle, grounded_scenes)
     bundle = _merge_segment_grounding_from_scene_anchors(bundle)
 
+    grounded_segments: list[dict[str, Any]] = []
+    segment_payloads: list[dict[str, Any]] = []
+    segments = [segment for segment in bundle.get("segments", []) if isinstance(segment, dict)]
+    for group in _group_consecutive_segments_by_scene(segments):
+        scene_name = clean_field_text(group[0].get("scene_name", "")) if group else ""
+        scene = scene_lookup.get(scene_name, {})
+        scene_path = Path(str(scene_image_paths.get(scene_name, "")).strip())
+        if not scene_name or not scene_path.exists() or not isinstance(scene, dict):
+            continue
+
+        if len(group) > 1:
+            expected_indexes = [int(segment.get("index", 0) or 0) for segment in group]
+            system_prompt, user_prompt = build_scene_sequence_image_grounding_prompts(group, scene)
+            try:
+                payload = llm.request(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    response_json=True,
+                    temperature=0.1,
+                    image_paths=[scene_path],
+                )
+            except Exception as exc:
+                segment_payloads.append(
+                    {
+                        "scene_name": scene_name,
+                        "segment_indexes": expected_indexes,
+                        "image_path": str(scene_path),
+                        "mode": "scene_sequence",
+                        "error": str(exc),
+                    }
+                )
+                payload = None
+
+            sequence_items = _segment_grounding_items_from_sequence_payload(payload, expected_indexes) if isinstance(payload, dict) else []
+            if len(sequence_items) == len(expected_indexes):
+                grouped_payload_record = {
+                    "scene_name": scene_name,
+                    "segment_indexes": expected_indexes,
+                    "image_path": str(scene_path),
+                    "mode": "scene_sequence",
+                    "payload": payload,
+                    "segments": [],
+                }
+                item_map = {int(item.get("index", 0) or 0): item for item in sequence_items}
+                for segment in group:
+                    segment_index = int(segment.get("index", 0) or 0)
+                    grounded_item = item_map.get(segment_index)
+                    if not grounded_item:
+                        continue
+                    coerced_layout, label_repairs = _coerce_layout_to_present_characters(
+                        grounded_item.get("layout", {}),
+                        list(segment.get("present_characters", []) or []),
+                        segment.get("blocking_layout", {}),
+                    )
+                    grounded_item["layout"] = coerced_layout
+                    if label_repairs:
+                        grounded_item["grounding_notes"] = uniq_strings(
+                            list(grounded_item.get("grounding_notes", [])) + [f"label_repairs: {', '.join(label_repairs)}"]
+                        )
+                    grouped_payload_record["segments"].append(
+                        {
+                            "segment_index": segment_index,
+                            "label_repairs": label_repairs,
+                            "coerced_layout": coerced_layout,
+                        }
+                    )
+                    grounded_segments.append(grounded_item)
+                segment_payloads.append(grouped_payload_record)
+                continue
+
+        for position, segment in enumerate(group):
+            segment_index = int(segment.get("index", 0) or 0)
+            previous_segment = group[position - 1] if position > 0 else None
+            system_prompt, user_prompt = build_segment_image_grounding_prompts(segment, scene, previous_segment)
+            try:
+                payload = llm.request(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    response_json=True,
+                    temperature=0.1,
+                    image_paths=[scene_path],
+                )
+            except Exception as exc:
+                segment_payloads.append(
+                    {
+                        "segment_index": segment_index,
+                        "scene_name": scene_name,
+                        "image_path": str(scene_path),
+                        "mode": "single_segment_fallback",
+                        "error": str(exc),
+                    }
+                )
+                continue
+            if not isinstance(payload, dict):
+                segment_payloads.append(
+                    {
+                        "segment_index": segment_index,
+                        "scene_name": scene_name,
+                        "image_path": str(scene_path),
+                        "mode": "single_segment_fallback",
+                        "error": "non_dict_payload",
+                    }
+                )
+                continue
+            segment_payloads.append(
+                {
+                    "segment_index": segment_index,
+                    "scene_name": scene_name,
+                    "image_path": str(scene_path),
+                    "mode": "single_segment_fallback",
+                    "payload": payload,
+                }
+            )
+            grounded_item = _segment_grounding_item(segment_index, payload)
+            coerced_layout, label_repairs = _coerce_layout_to_present_characters(
+                grounded_item.get("layout", {}),
+                list(segment.get("present_characters", []) or []),
+                segment.get("blocking_layout", {}),
+            )
+            grounded_item["layout"] = coerced_layout
+            if label_repairs:
+                grounded_item["grounding_notes"] = uniq_strings(
+                    list(grounded_item.get("grounding_notes", [])) + [f"label_repairs: {', '.join(label_repairs)}"]
+                )
+                segment_payloads[-1]["label_repairs"] = label_repairs
+                segment_payloads[-1]["coerced_layout"] = coerced_layout
+            grounded_segments.append(grounded_item)
+
+    bundle = _merge_direct_segment_grounding(bundle, grounded_segments)
+
     return bundle, {
         "skipped": False,
         "scene_grounding": scene_payloads,
-        "segment_grounding": list(bundle.get("llm_segment_image_grounding_v2", []) or []),
+        "segment_grounding": segment_payloads,
     }
