@@ -23,8 +23,10 @@ class PipelineV2Settings:
     generate_scene_images: bool
     regenerate_scene_images: bool
     image_api_url: str
+    image_edit_api_url: str
     image_model: str
     image_size: str
+    image_quality: str
     image_api_key: str | None
     image_timeout: int
     generate_videos: bool
@@ -36,6 +38,8 @@ class PipelineV2Settings:
     video_generate_audio: bool
     video_poll_interval: int
     video_poll_timeout: int
+    video_audio_reference_urls: tuple[str, ...] = ()
+    video_require_character_lock: bool = True
 
 
 @dataclass(frozen=True)

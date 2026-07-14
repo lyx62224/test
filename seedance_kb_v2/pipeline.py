@@ -5,7 +5,9 @@ from pathlib import Path
 
 from .compat import (
     DEFAULT_IMAGE_API_URL,
+    DEFAULT_IMAGE_EDIT_API_URL,
     DEFAULT_IMAGE_MODEL,
+    DEFAULT_IMAGE_QUALITY,
     DEFAULT_IMAGE_SIZE,
     DEFAULT_KB_DIR,
     build_seedance_markdown_from_compiled,
@@ -53,8 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--generate-scene-images", action="store_true", help="调用生图 API 生成场景图")
     parser.add_argument("--regenerate-scene-images", action="store_true", help="即使已有场景图路径，也强制重新生成")
     parser.add_argument("--image-api-url", default=DEFAULT_IMAGE_API_URL, help="生图 API URL")
+    parser.add_argument("--image-edit-api-url", default=DEFAULT_IMAGE_EDIT_API_URL, help="图生图 API URL")
     parser.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL, help="生图模型名")
     parser.add_argument("--image-size", default=DEFAULT_IMAGE_SIZE, help="生图尺寸，例如 1536x1024")
+    parser.add_argument("--image-quality", default=DEFAULT_IMAGE_QUALITY, help="生图质量参数，例如 high / auto")
     parser.add_argument("--image-api-key", help="可选的生图 API Key")
     parser.add_argument("--image-timeout", type=int, default=300, help="生图与下载超时时间（秒）")
     parser.add_argument("--vision-llm-provider", choices=["openai_compatible", "gemini_openai_compatible"], help="仅用于 overlay grounding 的 vision provider")
@@ -69,9 +73,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--video-ratio", default="16:9", help="视频宽高比，例如 16:9 / 9:16 / adaptive")
     parser.add_argument("--video-resolution", help="可选视频分辨率，例如 720p")
     parser.add_argument("--video-without-audio", action="store_true", help="生成视频时关闭音频")
+    parser.add_argument("--video-audio-reference", action="append", default=[], help="可选参考背景音 URL，可重复传入，支持逗号分隔多个 URL")
     parser.add_argument("--video-poll-interval", type=int, default=15, help="视频任务轮询间隔（秒）")
     parser.add_argument("--video-poll-timeout", type=int, default=1800, help="单段视频任务轮询超时（秒）")
     return parser
+
+
+def _normalize_video_audio_references(values: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    refs: list[str] = []
+    for value in values or []:
+        for item in str(value or "").replace("\n", ",").split(","):
+            text = item.strip()
+            if text and text not in refs:
+                refs.append(text)
+    return tuple(refs)
 
 
 def settings_from_args(args: argparse.Namespace) -> PipelineV2Settings:
@@ -89,8 +104,10 @@ def settings_from_args(args: argparse.Namespace) -> PipelineV2Settings:
         generate_scene_images=args.generate_scene_images,
         regenerate_scene_images=args.regenerate_scene_images,
         image_api_url=args.image_api_url,
+        image_edit_api_url=args.image_edit_api_url,
         image_model=args.image_model,
         image_size=args.image_size,
+        image_quality=args.image_quality,
         image_api_key=args.image_api_key,
         image_timeout=args.image_timeout,
         generate_videos=args.generate_videos,
@@ -102,6 +119,7 @@ def settings_from_args(args: argparse.Namespace) -> PipelineV2Settings:
         video_generate_audio=not args.video_without_audio,
         video_poll_interval=args.video_poll_interval,
         video_poll_timeout=args.video_poll_timeout,
+        video_audio_reference_urls=_normalize_video_audio_references(args.video_audio_reference),
     )
 
 

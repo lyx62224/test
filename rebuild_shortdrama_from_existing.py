@@ -9,7 +9,9 @@ from typing import Any
 
 from seedance_kb_v2.compat import (
     DEFAULT_IMAGE_API_URL,
+    DEFAULT_IMAGE_EDIT_API_URL,
     DEFAULT_IMAGE_MODEL,
+    DEFAULT_IMAGE_QUALITY,
     DEFAULT_IMAGE_SIZE,
     build_seedance_markdown_from_compiled,
     build_seedance_reference_bundle,
@@ -44,8 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--regenerate-character-images", action="store_true", help="即使已有角色图路径，也强制重新生成")
     parser.add_argument("--regenerate-scene-images", action="store_true", help="基于当前 bundle 重新生成空场景图，而不是复用旧场景图")
     parser.add_argument("--image-api-url", default=DEFAULT_IMAGE_API_URL, help="生图 API URL")
+    parser.add_argument("--image-edit-api-url", default=DEFAULT_IMAGE_EDIT_API_URL, help="图生图 API URL")
     parser.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL, help="生图模型名")
     parser.add_argument("--image-size", default=DEFAULT_IMAGE_SIZE, help="生图尺寸")
+    parser.add_argument("--image-quality", default=DEFAULT_IMAGE_QUALITY, help="生图质量参数")
     parser.add_argument("--image-api-key", help="可选生图 API Key")
     parser.add_argument("--image-timeout", type=int, default=300, help="生图与下载超时秒数")
     parser.add_argument("--vision-llm-provider", choices=["openai_compatible", "gemini_openai_compatible"], default="openai_compatible", help="用于 blocking 视觉校准的 vision provider")
@@ -60,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--video-ratio", default="16:9", help="视频宽高比")
     parser.add_argument("--video-resolution", help="可选视频分辨率，例如 720p")
     parser.add_argument("--video-without-audio", action="store_true", help="关闭视频音频")
+    parser.add_argument("--video-audio-reference", action="append", default=[], help="可选参考背景音 URL，可重复传入，支持逗号分隔多个 URL")
     parser.add_argument("--video-poll-interval", type=int, default=15, help="视频任务轮询间隔秒数")
     parser.add_argument("--video-poll-timeout", type=int, default=1800, help="单段视频任务轮询超时秒数")
     return parser
@@ -74,6 +79,16 @@ def _http_url(value: Any) -> str:
     if text.startswith(("http://", "https://", "asset://")):
         return text
     return ""
+
+
+def _normalize_video_audio_references(values: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    refs: list[str] = []
+    for value in values or []:
+        for item in str(value or "").replace("\n", ",").split(","):
+            text = item.strip()
+            if text and text not in refs:
+                refs.append(text)
+    return tuple(refs)
 
 
 def _path_key(value: str | Path) -> str:
@@ -226,7 +241,7 @@ def _normalize_storyboard(bundle: dict, manifest: dict) -> dict:
     return compiled
 
 
-def _save_prompt_bundle(bundle: dict, output_dir: Path, stem: str) -> None:
+def _save_prompt_bundle(bundle: dict, manifest: dict, output_dir: Path, stem: str) -> None:
     compiled = bundle.get("seedance_compiled", {}) if isinstance(bundle.get("seedance_compiled", {}), dict) else {}
     base_segments = {int(segment.get("index", 0) or 0): segment for segment in bundle.get("segments", []) if isinstance(segment, dict)}
     parts = [
@@ -250,7 +265,7 @@ def _save_prompt_bundle(bundle: dict, output_dir: Path, stem: str) -> None:
             parts.append(f"场景：{scene_name}")
         parts.append("")
         parts.append("```text")
-        parts.append(build_seedance_segment_video_prompt({**base_segment, **compiled_segment}))
+        parts.append(build_seedance_segment_video_prompt({**base_segment, **compiled_segment}, manifest))
         parts.append("```")
         parts.append("")
     (output_dir / f"{stem}_完整提示词汇总.md").write_text("\n".join(parts).strip() + "\n", encoding="utf-8")
@@ -298,10 +313,13 @@ def main() -> int:
 
     character_image_records: list[dict] = []
     if args.generate_character_images:
+        previous_character_paths = dict(manifest.get("character_image_paths", {})) if isinstance(manifest.get("character_image_paths", {}), dict) else {}
+        previous_character_urls = dict(manifest.get("character_image_urls", {})) if isinstance(manifest.get("character_image_urls", {}), dict) else {}
         manifest["character_image_paths"] = {}
         manifest["character_image_urls"] = {}
         manifest["character_refs"] = {}
-        manifest["character_source_image_paths"] = {}
+        manifest["character_source_image_paths"] = previous_character_paths
+        manifest["character_source_image_urls"] = previous_character_urls
         character_settings = PipelineV2Settings(
             input_path=input_path,
             output_dir=characters_dir,
@@ -316,8 +334,10 @@ def main() -> int:
             generate_scene_images=False,
             regenerate_scene_images=False,
             image_api_url=args.image_api_url,
+            image_edit_api_url=args.image_edit_api_url,
             image_model=args.image_model,
             image_size=args.image_size,
+            image_quality=args.image_quality,
             image_api_key=args.image_api_key or os.environ.get("IMAGE_API_KEY"),
             image_timeout=args.image_timeout,
             generate_videos=False,
@@ -346,10 +366,13 @@ def main() -> int:
         manifest["character_source_image_paths"] = copied_source_paths
     manifest["character_refs"] = dict(manifest.get("character_image_paths", {}))
     if args.regenerate_scene_images:
+        previous_scene_paths = dict(manifest.get("scene_image_paths", {})) if isinstance(manifest.get("scene_image_paths", {}), dict) else {}
+        previous_scene_urls = dict(manifest.get("scene_image_urls", {})) if isinstance(manifest.get("scene_image_urls", {}), dict) else {}
         manifest["scene_image_paths"] = {}
         manifest["scene_refs"] = {}
         manifest["scene_image_urls"] = {}
-        manifest["scene_source_image_paths"] = {}
+        manifest["scene_source_image_paths"] = previous_scene_paths
+        manifest["scene_source_image_urls"] = previous_scene_urls
         scene_settings = PipelineV2Settings(
             input_path=input_path,
             output_dir=scenes_dir,
@@ -364,8 +387,10 @@ def main() -> int:
             generate_scene_images=True,
             regenerate_scene_images=True,
             image_api_url=args.image_api_url,
+            image_edit_api_url=args.image_edit_api_url,
             image_model=args.image_model,
             image_size=args.image_size,
+            image_quality=args.image_quality,
             image_api_key=args.image_api_key or os.environ.get("IMAGE_API_KEY"),
             image_timeout=args.image_timeout,
             generate_videos=False,
@@ -457,7 +482,7 @@ def main() -> int:
         write_json(output_dir / f"{stem}_scene_image_tasks.json", scene_image_records)
     if character_image_records:
         write_json(output_dir / f"{stem}_character_image_tasks.json", character_image_records)
-    _save_prompt_bundle(bundle, output_dir, stem)
+    _save_prompt_bundle(bundle, manifest, output_dir, stem)
     write_stage_checkpoint(output_dir, stem, "93_storyboard_rebuilt", {"segments": len(bundle.get("seedance_compiled", {}).get("segments", []))})
 
     video_generation_records: list[dict] = []
@@ -477,8 +502,10 @@ def main() -> int:
             generate_scene_images=False,
             regenerate_scene_images=False,
             image_api_url=DEFAULT_IMAGE_API_URL,
+            image_edit_api_url=DEFAULT_IMAGE_EDIT_API_URL,
             image_model=DEFAULT_IMAGE_MODEL,
             image_size=DEFAULT_IMAGE_SIZE,
+            image_quality=DEFAULT_IMAGE_QUALITY,
             image_api_key=None,
             image_timeout=300,
             generate_videos=True,
@@ -490,6 +517,7 @@ def main() -> int:
             video_generate_audio=not args.video_without_audio,
             video_poll_interval=args.video_poll_interval,
             video_poll_timeout=args.video_poll_timeout,
+            video_audio_reference_urls=_normalize_video_audio_references(args.video_audio_reference),
         )
         video_generation_records = generate_seedance_videos_v2(bundle, manifest, output_dir, stem, settings)
         write_json(output_dir / f"{stem}_video_generation_tasks.json", video_generation_records)

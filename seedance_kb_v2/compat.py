@@ -45,9 +45,11 @@ CHARACTER_NEGATIVE = (
     "不要塑料皮肤，不要过度磨皮，不要完美对称脸，不要游戏角色脸，不要3D建模脸，不要现代造型。"
 )
 
-DEFAULT_IMAGE_API_URL = "https://vb.movieflow.ai/gpt-image/v1/images/generations"
-DEFAULT_IMAGE_MODEL = "gpt-image-2-all"
+DEFAULT_IMAGE_API_URL = "https://api.qnaigc.com/v1/images/generations"
+DEFAULT_IMAGE_EDIT_API_URL = "https://api.qnaigc.com/v1/images/edits"
+DEFAULT_IMAGE_MODEL = "openai/gpt-image-2"
 DEFAULT_IMAGE_SIZE = "1536x1024"
+DEFAULT_IMAGE_QUALITY = "high"
 TRAVEL_ARROW_MIN_DISTANCE = 0.12
 
 
@@ -71,6 +73,110 @@ def clean_whitespace(text: str) -> str:
 
 def clean_field_text(text: str) -> str:
     return clean_whitespace(text).strip("，。； ")
+
+
+def format_dialogue_turn(dialogue: dict[str, Any], *, include_timing: bool = False) -> str:
+    if not isinstance(dialogue, dict):
+        return ""
+    speaker = clean_field_text(dialogue.get("speaker", ""))
+    text = clean_field_text(dialogue.get("text", ""))
+    if not text:
+        return ""
+    quote_text = f"“{text}”"
+    prefix = f"{speaker}" if speaker else "人物"
+    detail = f"{prefix}：{quote_text}"
+    if include_timing:
+        timing = clean_field_text(dialogue.get("timing_hint", ""))
+        if timing:
+            detail = f"{timing} {detail}"
+    return detail
+
+
+def _timeline_slot_labels() -> list[str]:
+    return ["0-5秒", "5-10秒", "10-15秒"]
+
+
+def dialogue_timing_slot_index(timing_hint: str) -> int | None:
+    text = clean_whitespace(timing_hint)
+    if not text:
+        return None
+    match = re.search(r"(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)\s*秒", text)
+    if match:
+        start = float(match.group(1))
+        if start < 5:
+            return 0
+        if start < 10:
+            return 1
+        return 2
+    match = re.search(r"(\d+(?:\.\d+)?)\s*秒", text)
+    if match:
+        second = float(match.group(1))
+        if second < 5:
+            return 0
+        if second < 10:
+            return 1
+        if second <= 15:
+            return 2
+    return None
+
+
+def merge_dialogue_into_timeline(raw_timeline: list[Any], dialogue_turns: list[dict[str, Any]]) -> list[str]:
+    labels = _timeline_slot_labels()
+    slot_contents = ["", "", ""]
+    for index, raw_line in enumerate(raw_timeline[:3]):
+        text = clean_whitespace(raw_line)
+        if not text:
+            continue
+        if "：" in text:
+            prefix, content = text.split("：", 1)
+            if clean_field_text(prefix) in labels:
+                slot_contents[index] = clean_whitespace(content)
+                continue
+        if ":" in text:
+            prefix, content = text.split(":", 1)
+            if clean_field_text(prefix) in labels:
+                slot_contents[index] = clean_whitespace(content)
+                continue
+        slot_contents[index] = text
+
+    dialogues_by_slot: dict[int, list[str]] = {0: [], 1: [], 2: []}
+    unassigned: list[str] = []
+    for dialogue in dialogue_turns or []:
+        detail = format_dialogue_turn(dialogue, include_timing=False)
+        if not detail:
+            continue
+        dialogue_text = clean_field_text(dialogue.get("text", ""))
+        slot_index = dialogue_timing_slot_index(str(dialogue.get("timing_hint", "")))
+        if slot_index is None:
+            if any(dialogue_text and dialogue_text in content for content in slot_contents):
+                continue
+            unassigned.append(detail)
+            continue
+        if dialogue_text and dialogue_text in slot_contents[slot_index]:
+            continue
+        dialogues_by_slot[slot_index].append(detail)
+
+    for detail in unassigned:
+        for index, content in enumerate(slot_contents):
+            if content:
+                dialogues_by_slot[index].append(detail)
+                break
+        else:
+            dialogues_by_slot[0].append(detail)
+
+    merged: list[str] = []
+    for index, label in enumerate(labels):
+        parts: list[str] = []
+        if slot_contents[index]:
+            parts.append(slot_contents[index])
+        if dialogues_by_slot[index]:
+            parts.append(" ".join(dialogues_by_slot[index]))
+        content = " ".join(part for part in parts if part).strip()
+        if content:
+            merged.append(f"{label}：{content}")
+        else:
+            merged.append(f"{label}：")
+    return merged
 
 
 def clamp01(value: Any) -> float:
@@ -895,7 +1001,13 @@ def post_json_with_retries(
         try:
             response = requests.post(url, headers=request_headers, json=payload, timeout=timeout)
             response.raise_for_status()
-            return response.json()
+            try:
+                return response.json()
+            except Exception as exc:
+                body = response.text[:1000]
+                raise RuntimeError(
+                    f"POST {url} returned non-JSON response: status={response.status_code}, body={body}"
+                ) from exc
         except Exception as exc:  # pragma: no cover
             last_error = exc
             if attempt >= retries:
